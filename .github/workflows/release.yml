@@ -1,0 +1,68 @@
+name: Release Windows x64
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v1.0.0)'
+        required: false
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock') }}
+
+      - name: Run unit and integration tests
+        run: cargo test --locked
+
+      - name: Run self-check smoke test
+        run: cargo run --locked -- --self-check
+
+      - name: Build and package release EXE, ZIP, and MSIX
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.ref_name }}" -like "v*") { "${{ github.ref_name }}" } else { "${{ inputs.tag }}" }
+          ./scripts/build-release.ps1 -Version $tag -SkipTests
+          ./scripts/package-msix.ps1 -SkipBuild
+          $msix = Get-Item "dist/ComicFlow_*_x64.msix" | Select-Object -First 1
+          if ($msix) {
+            $hash = (Get-FileHash -Path $msix.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            Add-Content -Path "dist/SHA256SUMS.txt" -Value "$hash  $($msix.Name)" -Encoding UTF8
+          }
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}
+          name: ComicFlow ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            dist/ComicFlow-*-windows-x64.exe
+            dist/ComicFlow-*-windows-x64.zip
+            dist/ComicFlow_*_x64.msix
+            dist/SHA256SUMS.txt
