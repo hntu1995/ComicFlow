@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 $DistDir = Join-Path $Root 'dist'
 $StagingDir = Join-Path $DistDir 'msix-staging'
-$MsixOut = Join-Path $DistDir 'ComicFlow_1.0.0.0_x64.msix'
+$MsixOut = Join-Path $DistDir 'ComicFlow_1.1.0.0_x64.msix'
 
 function Find-WindowsSdkTool([string]$ToolName) {
     $kitsRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"

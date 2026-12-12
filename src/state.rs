@@ -14,6 +14,36 @@ pub const MAX_RECENT_FOLDERS: usize = 10;
 pub const MIN_AUTO_SCROLL_SPEED: f32 = 20.0;
 pub const MAX_AUTO_SCROLL_SPEED: f32 = 1200.0;
 pub const DEFAULT_AUTO_SCROLL_SPEED: f32 = 140.0;
+pub const MIN_EBOOK_FONT_SIZE: f32 = 12.0;
+pub const MAX_EBOOK_FONT_SIZE: f32 = 40.0;
+pub const DEFAULT_EBOOK_FONT_SIZE: f32 = 19.0;
+pub const DEFAULT_EBOOK_LINE_HEIGHT: f32 = 1.65;
+pub const DEFAULT_EBOOK_COLUMN_WIDTH: f32 = 760.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum MediaKind {
+    #[default]
+    ComicFolder,
+    EbookFile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LibraryFilterKind {
+    #[default]
+    All,
+    Comics,
+    Ebooks,
+}
+
+impl LibraryFilterKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            LibraryFilterKind::All => "All",
+            LibraryFilterKind::Comics => "Comics",
+            LibraryFilterKind::Ebooks => "Ebooks",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ReadingMode {
@@ -94,6 +124,12 @@ pub struct LibraryEntry {
     pub page_count: usize,
     pub added_unix: u64,
     pub last_opened_unix: u64,
+    #[serde(default)]
+    pub kind: MediaKind,
+    #[serde(default)]
+    pub format_badge: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -126,6 +162,9 @@ pub struct AppState {
     pub library_entries: Vec<LibraryEntry>,
     pub library_sort: LibrarySort,
     pub library_initialized: bool,
+    pub ebook_font_size: f32,
+    pub ebook_line_height: f32,
+    pub ebook_column_width: f32,
 }
 
 impl Default for AppState {
@@ -146,6 +185,9 @@ impl Default for AppState {
             library_entries: Vec::new(),
             library_sort: LibrarySort::LastRead,
             library_initialized: false,
+            ebook_font_size: DEFAULT_EBOOK_FONT_SIZE,
+            ebook_line_height: DEFAULT_EBOOK_LINE_HEIGHT,
+            ebook_column_width: DEFAULT_EBOOK_COLUMN_WIDTH,
         }
     }
 }
@@ -242,6 +284,23 @@ impl AppState {
         self.auto_scroll_speed = self
             .auto_scroll_speed
             .clamp(MIN_AUTO_SCROLL_SPEED, MAX_AUTO_SCROLL_SPEED);
+
+        if !self.ebook_font_size.is_finite() {
+            self.ebook_font_size = DEFAULT_EBOOK_FONT_SIZE;
+        }
+        self.ebook_font_size = self
+            .ebook_font_size
+            .clamp(MIN_EBOOK_FONT_SIZE, MAX_EBOOK_FONT_SIZE);
+
+        if !self.ebook_line_height.is_finite() {
+            self.ebook_line_height = DEFAULT_EBOOK_LINE_HEIGHT;
+        }
+        self.ebook_line_height = self.ebook_line_height.clamp(1.2, 2.4);
+
+        if !self.ebook_column_width.is_finite() {
+            self.ebook_column_width = DEFAULT_EBOOK_COLUMN_WIDTH;
+        }
+        self.ebook_column_width = self.ebook_column_width.clamp(460.0, 1300.0);
     }
 
     pub fn record_recent_folder(&mut self, folder: &Path) {
@@ -297,11 +356,31 @@ impl AppState {
     }
 
     pub fn sorted_library_entries(&self, filter: &str) -> Vec<&LibraryEntry> {
+        self.sorted_library_entries_filtered(filter, LibraryFilterKind::All)
+    }
+
+    pub fn sorted_library_entries_filtered(
+        &self,
+        filter: &str,
+        kind_filter: LibraryFilterKind,
+    ) -> Vec<&LibraryEntry> {
         let filter_lower = filter.trim().to_lowercase();
         let mut items: Vec<&LibraryEntry> = self
             .library_entries
             .iter()
-            .filter(|e| filter_lower.is_empty() || e.title.to_lowercase().contains(&filter_lower))
+            .filter(|e| match kind_filter {
+                LibraryFilterKind::All => true,
+                LibraryFilterKind::Comics => e.kind == MediaKind::ComicFolder,
+                LibraryFilterKind::Ebooks => e.kind == MediaKind::EbookFile,
+            })
+            .filter(|e| {
+                filter_lower.is_empty()
+                    || e.title.to_lowercase().contains(&filter_lower)
+                    || e.author
+                        .as_deref()
+                        .map(|a| a.to_lowercase().contains(&filter_lower))
+                        .unwrap_or(false)
+            })
             .collect();
 
         match self.library_sort {
@@ -364,7 +443,13 @@ mod tests {
             page_count: 10450,
             added_unix: 1_699_000_000,
             last_opened_unix: 1_700_000_000,
+            kind: MediaKind::ComicFolder,
+            format_badge: None,
+            author: None,
         });
+        state.ebook_font_size = 22.0;
+        state.ebook_line_height = 1.8;
+        state.ebook_column_width = 820.0;
         state.library_sort = LibrarySort::MostChapters;
         state.library_initialized = true;
 
@@ -391,6 +476,9 @@ mod tests {
         assert_eq!(loaded.library_entries[0].chapter_count, 398);
         assert_eq!(loaded.library_sort, LibrarySort::MostChapters);
         assert!(loaded.library_initialized);
+        assert!((loaded.ebook_font_size - 22.0).abs() < 1e-6);
+        assert!((loaded.ebook_line_height - 1.8).abs() < 1e-6);
+        assert!((loaded.ebook_column_width - 820.0).abs() < 1e-6);
     }
 
     #[test]
@@ -408,15 +496,21 @@ mod tests {
             page_count: 10450,
             added_unix: 100,
             last_opened_unix: 200,
+            kind: MediaKind::ComicFolder,
+            format_badge: None,
+            author: None,
         });
         state.upsert_library_entry(LibraryEntry {
             root_path: p2.clone(),
             title: "Series Alpha".to_string(),
             cover_path: None,
-            chapter_count: 182,
-            page_count: 5854,
+            chapter_count: 12,
+            page_count: 12,
             added_unix: 150,
             last_opened_unix: 500,
+            kind: MediaKind::EbookFile,
+            format_badge: Some("EPUB".to_string()),
+            author: Some("Author A".to_string()),
         });
 
         // Re-upsert p1 with newer open timestamp should keep original added_unix=100
@@ -428,10 +522,27 @@ mod tests {
             page_count: 10470,
             added_unix: 999,
             last_opened_unix: 800,
+            kind: MediaKind::ComicFolder,
+            format_badge: None,
+            author: None,
         });
         assert_eq!(state.library_entries.len(), 2);
         assert_eq!(state.library_entries[0].added_unix, 100);
         assert_eq!(state.library_entries[0].chapter_count, 399);
+
+        // Kind filter
+        assert_eq!(
+            state
+                .sorted_library_entries_filtered("", LibraryFilterKind::Ebooks)
+                .len(),
+            1
+        );
+        assert_eq!(
+            state
+                .sorted_library_entries_filtered("", LibraryFilterKind::Comics)
+                .len(),
+            1
+        );
 
         // LastRead: p1 (800) before p2 (500)
         state.library_sort = LibrarySort::LastRead;

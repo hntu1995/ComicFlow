@@ -54,17 +54,17 @@ Double-click `dist\ComicFlow_1.0.0.0_x64.msix` (after trusting the generated dev
 | **Privacy Policy URL** | `https://github.com/hntu1995/ComicFlow/blob/main/PRIVACY.md` |
 | **Support / Website URL** | `https://github.com/hntu1995/ComicFlow` |
 | **System Requirements** | Windows 10 version 2004 (19041) or Windows 11, x64 |
-| **Capabilities Disclosure** | Uses `runFullTrust` solely to open user-selected local comic image folders (`rfd` folder picker / drag-and-drop) and save local progress in `%APPDATA%\ComicFlow\state.json`. Zero network access or telemetry. |
+| **Capabilities Disclosure** | Uses `runFullTrust` solely to open user-selected local comic image folders and ebook files (`rfd` file/folder picker / drag-and-drop) and save local progress in `%APPDATA%\ComicFlow\state.json`. Zero network access or telemetry. |
 
 ---
 
 ## 4. Ready-to-Paste Store Listing Copy
 
 **Short Description:**
-> Fast, offline Windows comic, manga, and manhua reader with a visual bookshelf library, locked persistent zoom, hands-free Auto-Scroll, and seamless cross-chapter reading.
+> Fast, offline Windows comic, manga, and ebook reader (EPUB, PRC, MOBI, AZW, TXT) with a visual bookshelf library, locked persistent zoom, hands-free Auto-Scroll, and seamless cross-chapter reading.
 
 **Key Features:**
-- **Visual Comic Library**: Automatically tracks every comic folder you open with cover thumbnails, chapter counts, search, sorting, and per-series progress bars.
+- **Unified Comic & Ebook Library**: Automatically tracks every comic folder and ebook file (`.epub`, `.prc`, `.mobi`, `.azw`, `.txt`, `.html`) you open with cover thumbnails, format badges, search, sorting, and per-series progress bars.
 - **Locked Persistent Zoom**: Keep `Fit Width`, `Fit Height`, `Fit Page`, or `100%` (`20%–400%`) locked across every page and chapter—automatically normalizing mixed image resolutions into one clean column.
 - **Seamless Cross-Chapter Reading**: Scroll continuously across hundreds of chapters without manual folder switching, or flip pages in Single Page mode across chapter boundaries.
 - **Hands-Free Auto-Scroll**: Built-in smooth auto-scroll (`20–1200 px/s`) with quick presets (`Slow`, `Normal`, `Fast`, `Turbo`) and a floating Zen-mode control pill.

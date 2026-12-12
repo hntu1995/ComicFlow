@@ -404,6 +404,55 @@ pub fn discover_comic_folders(parent: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Discovers supported ebook files directly inside `parent` and 1 level deep in immediate
+/// non-system subdirectories, sorted naturally.
+pub fn discover_ebook_files(parent: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.')
+            || name.starts_with('$')
+            || name.eq_ignore_ascii_case("System Volume Information")
+        {
+            continue;
+        }
+        let path = entry.path();
+        if (ft.is_file() || ft.is_symlink()) && crate::ebook::is_supported_ebook(&path) {
+            found.push((name, path));
+        } else if ft.is_dir() {
+            subdirs.push((name, path));
+        }
+    }
+
+    subdirs.sort_by(|a, b| natural_cmp(&a.0, &b.0));
+    for (_, dir) in subdirs {
+        let Ok(sub_entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in sub_entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if (ft.is_file() || ft.is_symlink()) && crate::ebook::is_supported_ebook(&path) {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                found.push((name, path));
+            }
+        }
+    }
+
+    found.sort_by(|a, b| natural_cmp(&a.0, &b.0));
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -541,5 +590,23 @@ mod tests {
 
         let found = discover_comic_folders(parent);
         assert_eq!(found, vec![series_b, series_a]);
+    }
+
+    #[test]
+    fn discovers_ebook_files_under_parent() {
+        let tmp = TempDir::new().unwrap();
+        let parent = tmp.path();
+        let epub = parent.join("Alpha.epub");
+        let prc = parent.join("Books").join("Beta.prc");
+        let ignored = parent.join("$RECYCLE.BIN").join("trash.epub");
+        fs::create_dir_all(prc.parent().unwrap()).unwrap();
+        fs::create_dir_all(ignored.parent().unwrap()).unwrap();
+        File::create(&epub).unwrap();
+        File::create(&prc).unwrap();
+        File::create(&ignored).unwrap();
+        File::create(parent.join("image.jpg")).unwrap();
+
+        let found = discover_ebook_files(parent);
+        assert_eq!(found, vec![epub, prc]);
     }
 }

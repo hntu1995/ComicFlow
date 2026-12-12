@@ -6,13 +6,15 @@ use egui::{
     ScrollArea, Sense, Slider, Stroke, StrokeKind, Vec2, ViewportCommand,
 };
 
-use crate::library::{discover_comic_folders, Chapter, ComicLibrary};
+use crate::ebook::{cache_ebook_cover, is_supported_ebook, EbookDocument, TextBlock};
+use crate::library::{discover_comic_folders, discover_ebook_files, Chapter, ComicLibrary};
 use crate::loader::{CoverLoader, ImageLoader};
 use crate::reader::{compute_page_display_size, ReaderEngine, CHAPTER_BANNER_HEIGHT};
 use crate::state::{
-    current_unix_secs, normalize_series_key, AppState, LibraryEntry, LibrarySort, ReaderTheme,
-    ReadingMode, SeriesProgress, ZoomMode, MAX_AUTO_SCROLL_SPEED, MAX_ZOOM,
-    MIN_AUTO_SCROLL_SPEED, MIN_ZOOM,
+    current_unix_secs, normalize_series_key, AppState, LibraryEntry, LibraryFilterKind,
+    LibrarySort, MediaKind, ReaderTheme, ReadingMode, SeriesProgress, ZoomMode,
+    DEFAULT_EBOOK_FONT_SIZE, MAX_AUTO_SCROLL_SPEED, MAX_EBOOK_FONT_SIZE, MAX_ZOOM,
+    MIN_AUTO_SCROLL_SPEED, MIN_EBOOK_FONT_SIZE, MIN_ZOOM,
 };
 use crate::theme::{apply_dwm_dark_titlebar, apply_theme, configure_fonts, ThemePalette};
 
@@ -31,6 +33,7 @@ enum ActiveView {
 pub struct ComicFlowApp {
     state: AppState,
     library: Option<ComicLibrary>,
+    ebook: Option<EbookDocument>,
     load_error: Option<String>,
     loader: ImageLoader,
     cover_loader: CoverLoader,
@@ -38,6 +41,7 @@ pub struct ComicFlowApp {
     palette: ThemePalette,
     active_view: ActiveView,
     library_filter: String,
+    library_filter_kind: LibraryFilterKind,
     chapter_filter: String,
     scroll_sidebar_to_y: Option<f32>,
     zen_mode: bool,
@@ -52,6 +56,11 @@ pub struct ComicFlowApp {
     single_wheel_accum: f32,
     pending_zoom_anchor: Option<f64>,
     auto_scroll_active: bool,
+    ebook_chapter_idx: usize,
+    ebook_scroll_y: f32,
+    ebook_max_scroll_y: f32,
+    ebook_scroll_dirty: bool,
+    ebook_pending_scroll_frac: Option<f32>,
 }
 
 impl ComicFlowApp {
@@ -65,6 +74,7 @@ impl ComicFlowApp {
         let mut app = Self {
             state,
             library: None,
+            ebook: None,
             load_error: None,
             loader: ImageLoader::new(cc.egui_ctx.clone()),
             cover_loader: CoverLoader::new(cc.egui_ctx.clone()),
@@ -72,6 +82,7 @@ impl ComicFlowApp {
             palette,
             active_view: ActiveView::Library,
             library_filter: String::new(),
+            library_filter_kind: LibraryFilterKind::All,
             chapter_filter: String::new(),
             scroll_sidebar_to_y: None,
             zen_mode: false,
@@ -86,6 +97,11 @@ impl ComicFlowApp {
             single_wheel_accum: 0.0,
             pending_zoom_anchor: None,
             auto_scroll_active: false,
+            ebook_chapter_idx: 0,
+            ebook_scroll_y: 0.0,
+            ebook_max_scroll_y: 0.0,
+            ebook_scroll_dirty: false,
+            ebook_pending_scroll_frac: None,
         };
 
         if !app.state.library_initialized {
@@ -97,7 +113,11 @@ impl ComicFlowApp {
                 .cloned()
                 .collect();
             for seed in seeds {
-                let _ = app.add_folder_to_library(seed, false, &cc.egui_ctx);
+                if seed.is_file() && is_supported_ebook(&seed) {
+                    let _ = app.add_ebook_to_library(seed, false, &cc.egui_ctx);
+                } else {
+                    let _ = app.add_folder_to_library(seed, false, &cc.egui_ctx);
+                }
             }
             app.state.library_initialized = true;
             app.mark_state_dirty();
@@ -106,8 +126,12 @@ impl ComicFlowApp {
         let startup_path = initial_folder
             .or_else(|| app.state.last_folder.clone().filter(|p| p.exists()));
 
-        if let Some(folder) = startup_path {
-            app.open_folder(folder, &cc.egui_ctx);
+        if let Some(target) = startup_path {
+            if target.is_file() && is_supported_ebook(&target) {
+                app.open_ebook(target, &cc.egui_ctx);
+            } else {
+                app.open_folder(target, &cc.egui_ctx);
+            }
         } else {
             app.active_view = ActiveView::Library;
             cc.egui_ctx
@@ -124,6 +148,39 @@ impl ComicFlowApp {
     }
 
     fn flush_progress_to_state(&mut self, viewport_h: f64) {
+        if let Some(doc) = &self.ebook {
+            let ch_count = doc.chapters.len();
+            if ch_count == 0 {
+                return;
+            }
+            let ch_idx = self.ebook_chapter_idx.min(ch_count - 1);
+            let ch = &doc.chapters[ch_idx];
+            let frac = if self.ebook_max_scroll_y > 1.0 {
+                (self.ebook_scroll_y / self.ebook_max_scroll_y).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let quantized_frac = (frac * 100.0).round() as i32;
+            let key = (ch_idx, ch_count, quantized_frac);
+            if self.last_saved_progress_key == Some(key) {
+                return;
+            }
+            self.last_saved_progress_key = Some(key);
+            self.state.set_progress(
+                &doc.file_path,
+                SeriesProgress {
+                    chapter_name: ch.title.clone(),
+                    page_in_chapter: 0,
+                    intra_page_offset: frac,
+                    last_opened_unix: current_unix_secs(),
+                    global_page: ch_idx,
+                    chapter_page_count: ch_count,
+                },
+            );
+            self.mark_state_dirty();
+            return;
+        }
+
         let Some(lib) = &self.library else {
             return;
         };
@@ -170,12 +227,19 @@ impl ComicFlowApp {
         }
     }
 
+    fn directory_hint(&self) -> Option<PathBuf> {
+        let last = self.state.last_folder.as_ref()?;
+        if last.is_dir() {
+            Some(last.clone())
+        } else {
+            last.parent().filter(|p| p.exists()).map(Path::to_path_buf)
+        }
+    }
+
     fn open_folder_dialog(&mut self, ctx: &Context) {
         let mut dialog = rfd::FileDialog::new().set_title("Open Comic Folder");
-        if let Some(last) = &self.state.last_folder {
-            if last.exists() {
-                dialog = dialog.set_directory(last);
-            }
+        if let Some(dir) = self.directory_hint() {
+            dialog = dialog.set_directory(dir);
         }
         if let Some(folder) = dialog.pick_folder() {
             if self.active_view == ActiveView::Library {
@@ -193,30 +257,70 @@ impl ComicFlowApp {
         }
     }
 
+    fn open_ebook_dialog(&mut self, ctx: &Context) {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Open Ebook File")
+            .add_filter(
+                "Ebooks (EPUB, PRC, MOBI, AZW, TXT, HTML)",
+                &["epub", "prc", "mobi", "azw", "azw3", "txt", "html", "htm", "md"],
+            );
+        if let Some(dir) = self.directory_hint() {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(file) = dialog.pick_file() {
+            if self.active_view == ActiveView::Library {
+                if self.add_ebook_to_library(file.clone(), false, ctx) {
+                    let name = file
+                        .file_stem()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| file.display().to_string());
+                    self.chapter_toast =
+                        Some((format!("Added {name} to Library"), Instant::now()));
+                }
+            } else {
+                self.open_ebook(file, ctx);
+            }
+        }
+    }
+
     fn scan_parent_folder_dialog(&mut self, ctx: &Context) {
-        let mut dialog = rfd::FileDialog::new().set_title("Scan Parent Folder for Comics");
-        if let Some(last) = &self.state.last_folder {
-            if let Some(parent) = last.parent() {
+        let mut dialog = rfd::FileDialog::new().set_title("Scan Folder for Comics & Ebooks");
+        if let Some(dir) = self.directory_hint() {
+            if let Some(parent) = dir.parent() {
                 if parent.exists() {
                     dialog = dialog.set_directory(parent);
+                } else {
+                    dialog = dialog.set_directory(dir);
                 }
+            } else {
+                dialog = dialog.set_directory(dir);
             }
         }
         if let Some(parent) = dialog.pick_folder() {
-            let found = discover_comic_folders(&parent);
-            let mut added = 0usize;
-            for folder in found {
+            let comic_folders = discover_comic_folders(&parent);
+            let ebook_files = discover_ebook_files(&parent);
+            let mut added_comics = 0usize;
+            let mut added_ebooks = 0usize;
+            for folder in comic_folders {
                 if self.add_folder_to_library(folder, false, ctx) {
-                    added += 1;
+                    added_comics += 1;
                 }
             }
+            for ebook in ebook_files {
+                if self.add_ebook_to_library(ebook, false, ctx) {
+                    added_ebooks += 1;
+                }
+            }
+            let total = added_comics + added_ebooks;
             let parent_name = parent
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| parent.display().to_string());
             self.active_view = ActiveView::Library;
             self.chapter_toast = Some((
-                format!("Added/updated {added} comics from {parent_name}"),
+                format!(
+                    "Added/updated {total} items ({added_comics} comics, {added_ebooks} ebooks) from {parent_name}"
+                ),
                 Instant::now(),
             ));
         }
@@ -259,25 +363,100 @@ impl ComicFlowApp {
             page_count,
             added_unix: current_unix_secs(),
             last_opened_unix: existing_last_opened,
+            kind: MediaKind::ComicFolder,
+            format_badge: None,
+            author: None,
         });
         self.cover_loader.invalidate(&key);
         self.mark_state_dirty();
         true
     }
 
+    fn add_ebook_to_library(&mut self, path: PathBuf, open_immediately: bool, ctx: &Context) -> bool {
+        if open_immediately {
+            self.open_ebook(path, ctx);
+            return self.load_error.is_none();
+        }
+        let doc = match EbookDocument::load(&path) {
+            Ok(d) => d,
+            Err(err) => {
+                self.load_error = Some(err);
+                return false;
+            }
+        };
+        let key = normalize_series_key(&doc.file_path);
+        let existing_last_opened = self
+            .state
+            .get_progress(&doc.file_path)
+            .map(|p| p.last_opened_unix)
+            .unwrap_or(0);
+        let cover_path = doc
+            .cover_bytes
+            .as_deref()
+            .and_then(|b| cache_ebook_cover(&key, b));
+        let ch_count = doc.chapters.len();
+        let badge = doc.format_badge();
+        self.state.upsert_library_entry(LibraryEntry {
+            root_path: doc.file_path,
+            title: doc.title,
+            cover_path,
+            chapter_count: ch_count,
+            page_count: ch_count,
+            added_unix: current_unix_secs(),
+            last_opened_unix: existing_last_opened,
+            kind: MediaKind::EbookFile,
+            format_badge: Some(badge),
+            author: doc.author,
+        });
+        self.cover_loader.invalidate(&key);
+        self.load_error = None;
+        self.mark_state_dirty();
+        true
+    }
+
     fn refresh_library(&mut self) {
-        let paths: Vec<PathBuf> = self
+        let items: Vec<(PathBuf, MediaKind)> = self
             .state
             .library_entries
             .iter()
-            .map(|e| e.root_path.clone())
+            .map(|e| (e.root_path.clone(), e.kind))
             .collect();
         let mut updated = 0usize;
-        for path in paths {
+        for (path, kind) in items {
             if !path.exists() {
                 continue;
             }
-            if let Ok(lib) = ComicLibrary::load(path) {
+            let is_ebook = kind == MediaKind::EbookFile || (path.is_file() && is_supported_ebook(&path));
+            if is_ebook {
+                if let Ok(doc) = EbookDocument::load(&path) {
+                    let key = normalize_series_key(&doc.file_path);
+                    let existing_last_opened = self
+                        .state
+                        .get_progress(&doc.file_path)
+                        .map(|p| p.last_opened_unix)
+                        .unwrap_or(0);
+                    let cover_path = doc
+                        .cover_bytes
+                        .as_deref()
+                        .and_then(|b| cache_ebook_cover(&key, b));
+                    let ch_count = doc.chapters.len();
+                    let badge = doc.format_badge();
+                    self.state.upsert_library_entry(LibraryEntry {
+                        root_path: doc.file_path,
+                        title: doc.title,
+                        cover_path,
+                        chapter_count: ch_count,
+                        page_count: ch_count,
+                        added_unix: current_unix_secs(),
+                        last_opened_unix: existing_last_opened,
+                        kind: MediaKind::EbookFile,
+                        format_badge: Some(badge),
+                        author: doc.author,
+                    });
+                    self.cover_loader.invalidate(&key);
+                    updated += 1;
+                }
+            } else if let Ok(lib) = ComicLibrary::load(path) {
                 let key = normalize_series_key(&lib.root_path);
                 let existing_last_opened = self
                     .state
@@ -295,6 +474,9 @@ impl ComicFlowApp {
                     page_count,
                     added_unix: current_unix_secs(),
                     last_opened_unix: existing_last_opened,
+                    kind: MediaKind::ComicFolder,
+                    format_badge: None,
+                    author: None,
                 });
                 self.cover_loader.invalidate(&key);
                 updated += 1;
@@ -302,7 +484,7 @@ impl ComicFlowApp {
         }
         self.mark_state_dirty();
         self.chapter_toast = Some((
-            format!("Library refreshed · {updated} comics"),
+            format!("Library refreshed · {updated} items"),
             Instant::now(),
         ));
     }
@@ -314,13 +496,21 @@ impl ComicFlowApp {
         ctx.send_viewport_cmd(ViewportCommand::Title("Library — ComicFlow".to_string()));
     }
 
+    fn active_media_title(&self) -> Option<&str> {
+        self.library
+            .as_ref()
+            .map(|l| l.title.as_str())
+            .or_else(|| self.ebook.as_ref().map(|e| e.title.as_str()))
+    }
+
+    fn has_active_media(&self) -> bool {
+        self.library.is_some() || self.ebook.is_some()
+    }
+
     fn switch_to_reader(&mut self, ctx: &Context) {
-        if let Some(lib) = &self.library {
+        if let Some(title) = self.active_media_title().map(str::to_string) {
             self.active_view = ActiveView::Reader;
-            ctx.send_viewport_cmd(ViewportCommand::Title(format!(
-                "{} — ComicFlow",
-                lib.title
-            )));
+            ctx.send_viewport_cmd(ViewportCommand::Title(format!("{title} — ComicFlow")));
         }
     }
 
@@ -332,6 +522,7 @@ impl ComicFlowApp {
             Ok(lib) => {
                 self.loader.reset_for_new_library();
                 self.engine.reset_for_new_library();
+                self.ebook = None;
                 self.chapter_filter.clear();
                 self.load_error = None;
                 self.last_saved_progress_key = None;
@@ -362,6 +553,9 @@ impl ComicFlowApp {
                     page_count: lib.page_count(),
                     added_unix: now_secs,
                     last_opened_unix: now_secs,
+                    kind: MediaKind::ComicFolder,
+                    format_badge: None,
+                    author: None,
                 });
                 self.state.record_recent_folder(&lib.root_path);
                 self.mark_state_dirty();
@@ -382,17 +576,104 @@ impl ComicFlowApp {
         }
     }
 
+    fn open_ebook(&mut self, path: PathBuf, ctx: &Context) {
+        self.flush_progress_to_state(800.0);
+
+        match EbookDocument::load(&path) {
+            Ok(doc) => {
+                self.loader.reset_for_new_library();
+                self.engine.reset_for_new_library();
+                self.library = None;
+                self.chapter_filter.clear();
+                self.load_error = None;
+                self.last_saved_progress_key = None;
+                self.auto_scroll_active = false;
+
+                let resume = self.state.get_progress(&doc.file_path).cloned();
+                let ch_count = doc.chapters.len();
+                let ch_idx = resume
+                    .as_ref()
+                    .and_then(|p| {
+                        doc.chapters
+                            .iter()
+                            .position(|c| c.title == p.chapter_name)
+                            .or_else(|| (p.global_page < ch_count).then_some(p.global_page))
+                    })
+                    .unwrap_or(0)
+                    .min(ch_count.saturating_sub(1));
+
+                let resume_frac = resume
+                    .as_ref()
+                    .map(|p| p.intra_page_offset.clamp(0.0, 1.0))
+                    .unwrap_or(0.0);
+
+                self.ebook_chapter_idx = ch_idx;
+                self.ebook_scroll_y = 0.0;
+                self.ebook_max_scroll_y = 0.0;
+                self.ebook_scroll_dirty = true;
+                self.ebook_pending_scroll_frac = (resume_frac > 0.01).then_some(resume_frac);
+
+                let key = normalize_series_key(&doc.file_path);
+                let cover_path = doc
+                    .cover_bytes
+                    .as_deref()
+                    .and_then(|b| cache_ebook_cover(&key, b));
+                let now_secs = current_unix_secs();
+                let badge = doc.format_badge();
+
+                self.state.upsert_library_entry(LibraryEntry {
+                    root_path: doc.file_path.clone(),
+                    title: doc.title.clone(),
+                    cover_path,
+                    chapter_count: ch_count,
+                    page_count: ch_count,
+                    added_unix: now_secs,
+                    last_opened_unix: now_secs,
+                    kind: MediaKind::EbookFile,
+                    format_badge: Some(badge),
+                    author: doc.author.clone(),
+                });
+                self.cover_loader.invalidate(&key);
+                self.state.last_folder = Some(doc.file_path.clone());
+                self.mark_state_dirty();
+
+                ctx.send_viewport_cmd(ViewportCommand::Title(format!(
+                    "{} — ComicFlow",
+                    doc.title
+                )));
+
+                self.ebook = Some(doc);
+                self.active_view = ActiveView::Reader;
+                self.show_settings = false;
+                self.scroll_sidebar_to_active();
+            }
+            Err(err) => {
+                self.load_error = Some(err);
+            }
+        }
+    }
+
     fn scroll_sidebar_to_active(&mut self) {
-        let Some(lib) = &self.library else {
-            return;
-        };
-        let active_idx = self.active_chapter_index(lib, 800.0);
         let filter_lower = self.chapter_filter.trim().to_lowercase();
-        let row_pos = lib
-            .chapters
-            .iter()
-            .filter(|c| filter_lower.is_empty() || c.name.to_lowercase().contains(&filter_lower))
-            .position(|c| c.index == active_idx);
+        let row_pos = if let Some(doc) = &self.ebook {
+            let active_idx = self.ebook_chapter_idx;
+            doc.chapters
+                .iter()
+                .filter(|c| {
+                    filter_lower.is_empty() || c.title.to_lowercase().contains(&filter_lower)
+                })
+                .position(|c| c.index == active_idx)
+        } else if let Some(lib) = &self.library {
+            let active_idx = self.active_chapter_index(lib, 800.0);
+            lib.chapters
+                .iter()
+                .filter(|c| {
+                    filter_lower.is_empty() || c.name.to_lowercase().contains(&filter_lower)
+                })
+                .position(|c| c.index == active_idx)
+        } else {
+            None
+        };
         if let Some(pos) = row_pos {
             let row_stride = 32.0;
             self.scroll_sidebar_to_y = Some((pos as f32 * row_stride - 120.0).max(0.0));
@@ -417,6 +698,18 @@ impl ComicFlowApp {
     }
 
     fn jump_to_chapter(&mut self, ch_idx: usize, viewport_h: f64) {
+        if let Some(doc) = &self.ebook {
+            let Some(ch) = doc.chapters.get(ch_idx) else {
+                return;
+            };
+            self.ebook_chapter_idx = ch.index;
+            self.ebook_scroll_y = 0.0;
+            self.ebook_scroll_dirty = true;
+            self.ebook_pending_scroll_frac = None;
+            self.chapter_toast = Some((ch.title.clone(), Instant::now()));
+            self.scroll_sidebar_to_active();
+            return;
+        }
         let Some(lib) = &self.library else {
             return;
         };
@@ -431,6 +724,22 @@ impl ComicFlowApp {
     }
 
     fn step_chapter(&mut self, delta: isize, viewport_h: f64) {
+        if let Some(doc) = &self.ebook {
+            if doc.chapters.is_empty() {
+                return;
+            }
+            let cur = self.ebook_chapter_idx;
+            let next = if delta >= 0 {
+                cur.saturating_add(delta as usize)
+                    .min(doc.chapters.len() - 1)
+            } else {
+                cur.saturating_sub(delta.unsigned_abs())
+            };
+            if next != cur {
+                self.jump_to_chapter(next, viewport_h);
+            }
+            return;
+        }
         let Some(lib) = &self.library else {
             return;
         };
@@ -446,6 +755,18 @@ impl ComicFlowApp {
         };
         if next != cur {
             self.jump_to_chapter(next, viewport_h);
+        }
+    }
+
+    fn adjust_ebook_font_size(&mut self, new_size: f32) {
+        let clamped = new_size.clamp(MIN_EBOOK_FONT_SIZE, MAX_EBOOK_FONT_SIZE);
+        if (clamped - self.state.ebook_font_size).abs() > 0.1 {
+            self.state.ebook_font_size = clamped;
+            self.mark_state_dirty();
+            self.chapter_toast = Some((
+                format!("Font · {} pt", clamped.round() as i32),
+                Instant::now(),
+            ));
         }
     }
 
@@ -490,18 +811,20 @@ impl ComicFlowApp {
     }
 
     fn toggle_auto_scroll(&mut self, viewport_h: f64) {
-        let Some(lib) = &self.library else {
+        if !self.has_active_media() {
             return;
-        };
+        }
         if !self.auto_scroll_active {
-            if self.state.reading_mode == ReadingMode::SinglePage {
-                self.state.reading_mode = ReadingMode::ContinuousScroll;
-                self.engine.sync_mode_switch(
-                    ReadingMode::ContinuousScroll,
-                    lib.page_count(),
-                    viewport_h,
-                );
-                self.mark_state_dirty();
+            if let Some(lib) = &self.library {
+                if self.state.reading_mode == ReadingMode::SinglePage {
+                    self.state.reading_mode = ReadingMode::ContinuousScroll;
+                    self.engine.sync_mode_switch(
+                        ReadingMode::ContinuousScroll,
+                        lib.page_count(),
+                        viewport_h,
+                    );
+                    self.mark_state_dirty();
+                }
             }
             self.auto_scroll_active = true;
             let spd = self.state.auto_scroll_speed.round() as i32;
@@ -542,6 +865,10 @@ impl ComicFlowApp {
 
         if dropped.len() == 1 && self.active_view == ActiveView::Reader {
             let path = dropped.into_iter().next().unwrap();
+            if path.is_file() && is_supported_ebook(&path) {
+                self.open_ebook(path, ctx);
+                return;
+            }
             let folder = if path.is_dir() {
                 path
             } else {
@@ -550,11 +877,17 @@ impl ComicFlowApp {
             if self.add_folder_to_library(folder.clone(), true, ctx) {
                 return;
             }
-            let discovered = discover_comic_folders(&folder);
-            if !discovered.is_empty() {
+            let discovered_comics = discover_comic_folders(&folder);
+            let discovered_ebooks = discover_ebook_files(&folder);
+            if !discovered_comics.is_empty() || !discovered_ebooks.is_empty() {
                 let mut added = 0usize;
-                for sub in discovered {
+                for sub in discovered_comics {
                     if self.add_folder_to_library(sub, false, ctx) {
+                        added += 1;
+                    }
+                }
+                for eb in discovered_ebooks {
+                    if self.add_ebook_to_library(eb, false, ctx) {
                         added += 1;
                     }
                 }
@@ -562,7 +895,7 @@ impl ComicFlowApp {
                     self.load_error = None;
                     self.switch_to_library(ctx);
                     self.chapter_toast = Some((
-                        format!("Added/updated {added} comic(s) to Library"),
+                        format!("Added/updated {added} item(s) to Library"),
                         Instant::now(),
                     ));
                 }
@@ -572,6 +905,12 @@ impl ComicFlowApp {
 
         let mut added = 0usize;
         for path in dropped {
+            if path.is_file() && is_supported_ebook(&path) {
+                if self.add_ebook_to_library(path, false, ctx) {
+                    added += 1;
+                }
+                continue;
+            }
             let folder = if path.is_dir() {
                 path
             } else {
@@ -585,20 +924,31 @@ impl ComicFlowApp {
                         added += 1;
                     }
                 }
+                for eb in discover_ebook_files(&folder) {
+                    if self.add_ebook_to_library(eb, false, ctx) {
+                        added += 1;
+                    }
+                }
             }
         }
         if added > 0 {
             self.chapter_toast = Some((
-                format!("Added/updated {added} comic(s) to Library"),
+                format!("Added/updated {added} item(s) to Library"),
                 Instant::now(),
             ));
         }
     }
 
     fn handle_keyboard(&mut self, ctx: &Context, viewport_h: f64) {
-        let open_requested =
-            ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::O));
-        if open_requested {
+        let (open_folder_req, open_ebook_req) = ctx.input(|i| {
+            let ctrl_o = i.modifiers.ctrl && i.key_pressed(Key::O);
+            (ctrl_o && !i.modifiers.shift, ctrl_o && i.modifiers.shift)
+        });
+        if open_ebook_req {
+            self.open_ebook_dialog(ctx);
+            return;
+        }
+        if open_folder_req {
             self.open_folder_dialog(ctx);
             return;
         }
@@ -722,29 +1072,43 @@ impl ComicFlowApp {
             self.state.sidebar_open = !self.state.sidebar_open;
             self.mark_state_dirty();
         }
-        if m_pressed {
+        if m_pressed && self.library.is_some() {
             self.toggle_reading_mode(viewport_h);
         }
         if zoom_in {
-            self.adjust_zoom(self.state.zoom + 0.10, Some(viewport_h * 0.5));
+            if self.ebook.is_some() {
+                self.adjust_ebook_font_size(self.state.ebook_font_size + 1.0);
+            } else {
+                self.adjust_zoom(self.state.zoom + 0.10, Some(viewport_h * 0.5));
+            }
         }
         if zoom_out {
-            self.adjust_zoom(self.state.zoom - 0.10, Some(viewport_h * 0.5));
+            if self.ebook.is_some() {
+                self.adjust_ebook_font_size(self.state.ebook_font_size - 1.0);
+            } else {
+                self.adjust_zoom(self.state.zoom - 0.10, Some(viewport_h * 0.5));
+            }
         }
         if zoom_reset {
-            self.reset_zoom();
+            if self.ebook.is_some() {
+                self.adjust_ebook_font_size(DEFAULT_EBOOK_FONT_SIZE);
+            } else {
+                self.reset_zoom();
+            }
         }
-        if key_1 {
-            self.set_zoom_mode(ZoomMode::FitWidth);
-        }
-        if key_2 {
-            self.set_zoom_mode(ZoomMode::FitHeight);
-        }
-        if key_3 {
-            self.set_zoom_mode(ZoomMode::FitPage);
-        }
-        if key_4 {
-            self.set_zoom_mode(ZoomMode::Original);
+        if self.library.is_some() {
+            if key_1 {
+                self.set_zoom_mode(ZoomMode::FitWidth);
+            }
+            if key_2 {
+                self.set_zoom_mode(ZoomMode::FitHeight);
+            }
+            if key_3 {
+                self.set_zoom_mode(ZoomMode::FitPage);
+            }
+            if key_4 {
+                self.set_zoom_mode(ZoomMode::Original);
+            }
         }
         if prev_ch {
             self.step_chapter(-1, viewport_h);
@@ -767,6 +1131,44 @@ impl ComicFlowApp {
             self.auto_scroll_active = false;
             self.chapter_toast = Some(("Auto-Scroll Paused".to_string(), Instant::now()));
             space_consumed = true;
+        }
+
+        if self.ebook.is_some() {
+            if prev_page_key {
+                self.step_chapter(-1, viewport_h);
+            }
+            if next_page_key {
+                self.step_chapter(1, viewport_h);
+            }
+            let step_px = 36.0 * self.state.scroll_speed;
+            if up_held {
+                self.ebook_scroll_y = (self.ebook_scroll_y - step_px).max(0.0);
+                self.ebook_scroll_dirty = true;
+            }
+            if down_held {
+                self.ebook_scroll_y =
+                    (self.ebook_scroll_y + step_px).min(self.ebook_max_scroll_y.max(0.0));
+                self.ebook_scroll_dirty = true;
+            }
+            if page_down || (space_pressed && !shift_held && !space_consumed) {
+                self.ebook_scroll_y = (self.ebook_scroll_y + (viewport_h as f32) * 0.85)
+                    .min(self.ebook_max_scroll_y.max(0.0));
+                self.ebook_scroll_dirty = true;
+            }
+            if page_up || (space_pressed && shift_held) {
+                self.ebook_scroll_y =
+                    (self.ebook_scroll_y - (viewport_h as f32) * 0.85).max(0.0);
+                self.ebook_scroll_dirty = true;
+            }
+            if home_pressed {
+                self.ebook_scroll_y = 0.0;
+                self.ebook_scroll_dirty = true;
+            }
+            if end_pressed {
+                self.ebook_scroll_y = self.ebook_max_scroll_y.max(0.0);
+                self.ebook_scroll_dirty = true;
+            }
+            return;
         }
 
         let Some(total_pages) = self.library.as_ref().map(|l| l.page_count()) else {
@@ -893,15 +1295,22 @@ impl ComicFlowApp {
                             self.open_folder_dialog(ctx);
                         }
                         if ui
+                            .button("+ Add Ebook")
+                            .on_hover_text("Add an EPUB, PRC, MOBI, AZW, TXT, or HTML book (Ctrl+Shift+O)")
+                            .clicked()
+                        {
+                            self.open_ebook_dialog(ctx);
+                        }
+                        if ui
                             .button("Scan Folder")
-                            .on_hover_text("Scan a parent folder containing multiple comics")
+                            .on_hover_text("Scan a parent folder for comics & ebooks")
                             .clicked()
                         {
                             self.scan_parent_folder_dialog(ctx);
                         }
                         if ui
                             .button("Refresh")
-                            .on_hover_text("Rescan library folders for new chapters")
+                            .on_hover_text("Rescan library items for updates")
                             .clicked()
                         {
                             self.refresh_library();
@@ -916,7 +1325,15 @@ impl ComicFlowApp {
                             self.mark_state_dirty();
                         }
 
-                        if ui
+                        if self.ebook.is_some() {
+                            if ui
+                                .button("Open Ebook")
+                                .on_hover_text("Open Ebook File (Ctrl+Shift+O)")
+                                .clicked()
+                            {
+                                self.open_ebook_dialog(ctx);
+                            }
+                        } else if ui
                             .button("Open Folder")
                             .on_hover_text("Open Comic Folder (Ctrl+O)")
                             .clicked()
@@ -924,7 +1341,51 @@ impl ComicFlowApp {
                             self.open_folder_dialog(ctx);
                         }
 
-                        if let Some(lib) = &self.library {
+                        if let Some(doc) = &self.ebook {
+                            ui.separator();
+                            ui.label(
+                                RichText::new(elide_text(&doc.title, 32))
+                                    .strong()
+                                    .size(14.5)
+                                    .color(pal.text_primary),
+                            );
+                            if let Some(author) = &doc.author {
+                                ui.label(
+                                    RichText::new(format!("by {}", elide_text(author, 20)))
+                                        .size(12.0)
+                                        .color(pal.text_muted),
+                                );
+                            }
+
+                            let active_ch_idx = self.ebook_chapter_idx;
+                            let ch_count = doc.chapters.len();
+                            let active_ch_name = doc
+                                .chapters
+                                .get(active_ch_idx)
+                                .map(|c| elide_text(&c.title, 26))
+                                .unwrap_or_default();
+
+                            ui.separator();
+                            if ui
+                                .add_enabled(active_ch_idx > 0, egui::Button::new("◀"))
+                                .on_hover_text("Previous Chapter ([)")
+                                .clicked()
+                            {
+                                self.step_chapter(-1, viewport_h);
+                            }
+                            ui.label(
+                                RichText::new(active_ch_name)
+                                    .size(13.0)
+                                    .color(pal.accent),
+                            );
+                            if ui
+                                .add_enabled(active_ch_idx + 1 < ch_count, egui::Button::new("▶"))
+                                .on_hover_text("Next Chapter (])")
+                                .clicked()
+                            {
+                                self.step_chapter(1, viewport_h);
+                            }
+                        } else if let Some(lib) = &self.library {
                             ui.separator();
                             ui.label(
                                 RichText::new(&lib.title)
@@ -994,66 +1455,91 @@ impl ComicFlowApp {
                         if !in_library {
                             ui.separator();
 
-                            if ui
-                                .button("+")
-                                .on_hover_text("Zoom In (+)")
-                                .clicked()
-                            {
-                                self.adjust_zoom(self.state.zoom + 0.10, Some(viewport_h * 0.5));
-                            }
-
-                            let zoom_pct = (self.state.zoom * 100.0).round() as i32;
-                            if ui
-                                .button(format!("{zoom_pct}%"))
-                                .on_hover_text("Reset Zoom (0)")
-                                .clicked()
-                            {
-                                self.reset_zoom();
-                            }
-
-                            if ui
-                                .button("-")
-                                .on_hover_text("Zoom Out (-)")
-                                .clicked()
-                            {
-                                self.adjust_zoom(self.state.zoom - 0.10, Some(viewport_h * 0.5));
-                            }
-
-                            for mode in [
-                                ZoomMode::Original,
-                                ZoomMode::FitPage,
-                                ZoomMode::FitHeight,
-                                ZoomMode::FitWidth,
-                            ] {
+                            if self.ebook.is_some() {
                                 if ui
-                                    .selectable_label(
-                                        self.state.zoom_mode == mode,
-                                        mode.short_label(),
-                                    )
+                                    .button("+")
+                                    .on_hover_text("Larger Font (+)")
                                     .clicked()
                                 {
-                                    self.set_zoom_mode(mode);
+                                    self.adjust_ebook_font_size(self.state.ebook_font_size + 1.0);
                                 }
-                            }
+                                let pt = self.state.ebook_font_size.round() as i32;
+                                if ui
+                                    .button(format!("{pt}pt"))
+                                    .on_hover_text("Reset Font Size (0)")
+                                    .clicked()
+                                {
+                                    self.adjust_ebook_font_size(DEFAULT_EBOOK_FONT_SIZE);
+                                }
+                                if ui
+                                    .button("-")
+                                    .on_hover_text("Smaller Font (-)")
+                                    .clicked()
+                                {
+                                    self.adjust_ebook_font_size(self.state.ebook_font_size - 1.0);
+                                }
+                            } else {
+                                if ui
+                                    .button("+")
+                                    .on_hover_text("Zoom In (+)")
+                                    .clicked()
+                                {
+                                    self.adjust_zoom(self.state.zoom + 0.10, Some(viewport_h * 0.5));
+                                }
 
-                            ui.separator();
+                                let zoom_pct = (self.state.zoom * 100.0).round() as i32;
+                                if ui
+                                    .button(format!("{zoom_pct}%"))
+                                    .on_hover_text("Reset Zoom (0)")
+                                    .clicked()
+                                {
+                                    self.reset_zoom();
+                                }
 
-                            let is_single = self.state.reading_mode == ReadingMode::SinglePage;
-                            if ui
-                                .selectable_label(is_single, "Single")
-                                .on_hover_text("Single Page Mode (M)")
-                                .clicked()
-                                && !is_single
-                            {
-                                self.toggle_reading_mode(viewport_h);
-                            }
-                            if ui
-                                .selectable_label(!is_single, "Scroll")
-                                .on_hover_text("Continuous Scroll Mode (M)")
-                                .clicked()
-                                && is_single
-                            {
-                                self.toggle_reading_mode(viewport_h);
+                                if ui
+                                    .button("-")
+                                    .on_hover_text("Zoom Out (-)")
+                                    .clicked()
+                                {
+                                    self.adjust_zoom(self.state.zoom - 0.10, Some(viewport_h * 0.5));
+                                }
+
+                                for mode in [
+                                    ZoomMode::Original,
+                                    ZoomMode::FitPage,
+                                    ZoomMode::FitHeight,
+                                    ZoomMode::FitWidth,
+                                ] {
+                                    if ui
+                                        .selectable_label(
+                                            self.state.zoom_mode == mode,
+                                            mode.short_label(),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.set_zoom_mode(mode);
+                                    }
+                                }
+
+                                ui.separator();
+
+                                let is_single = self.state.reading_mode == ReadingMode::SinglePage;
+                                if ui
+                                    .selectable_label(is_single, "Single")
+                                    .on_hover_text("Single Page Mode (M)")
+                                    .clicked()
+                                    && !is_single
+                                {
+                                    self.toggle_reading_mode(viewport_h);
+                                }
+                                if ui
+                                    .selectable_label(!is_single, "Scroll")
+                                    .on_hover_text("Continuous Scroll Mode (M)")
+                                    .clicked()
+                                    && is_single
+                                {
+                                    self.toggle_reading_mode(viewport_h);
+                                }
                             }
 
                             ui.separator();
@@ -1077,7 +1563,7 @@ impl ComicFlowApp {
     }
 
     fn render_sidebar(&mut self, ctx: &Context, viewport_h: f64) {
-        if !self.state.sidebar_open || self.library.is_none() {
+        if !self.state.sidebar_open || !self.has_active_media() {
             return;
         }
         let pal = self.palette;
@@ -1094,12 +1580,17 @@ impl ComicFlowApp {
                     .stroke(Stroke::new(1.0_f32, pal.border)),
             )
             .show(ctx, |ui| {
-                let lib = self.library.as_ref().unwrap();
-                let active_ch_idx = self.active_chapter_index(lib, viewport_h);
+                let (ch_total, active_ch_idx) = if let Some(doc) = &self.ebook {
+                    (doc.chapters.len(), self.ebook_chapter_idx)
+                } else if let Some(lib) = &self.library {
+                    (lib.chapters.len(), self.active_chapter_index(lib, viewport_h))
+                } else {
+                    (0, 0)
+                };
 
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("Chapters ({})", lib.chapters.len()))
+                        RichText::new(format!("Chapters ({ch_total})"))
                             .strong()
                             .size(13.5)
                             .color(pal.text_primary),
@@ -1129,14 +1620,30 @@ impl ComicFlowApp {
                 ui.add_space(6.0);
 
                 let filter_lower = self.chapter_filter.trim().to_lowercase();
-                let filtered: Vec<(usize, &str, usize)> = lib
-                    .chapters
-                    .iter()
-                    .filter(|c| {
-                        filter_lower.is_empty() || c.name.to_lowercase().contains(&filter_lower)
-                    })
-                    .map(|c| (c.index, c.name.as_str(), c.page_count))
-                    .collect();
+                let filtered: Vec<(usize, String, String)> = if let Some(doc) = &self.ebook {
+                    doc.chapters
+                        .iter()
+                        .filter(|c| {
+                            filter_lower.is_empty()
+                                || c.title.to_lowercase().contains(&filter_lower)
+                        })
+                        .map(|c| {
+                            let kb = (c.char_count.max(500) as f32 / 1000.0).ceil() as usize;
+                            (c.index, elide_text(&c.title, 26), format!("{kb}k"))
+                        })
+                        .collect()
+                } else if let Some(lib) = &self.library {
+                    lib.chapters
+                        .iter()
+                        .filter(|c| {
+                            filter_lower.is_empty()
+                                || c.name.to_lowercase().contains(&filter_lower)
+                        })
+                        .map(|c| (c.index, c.name.clone(), format!("{}p", c.page_count)))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
 
                 let row_height = 28.0;
                 let mut scroll_area = ScrollArea::vertical()
@@ -1148,8 +1655,8 @@ impl ComicFlowApp {
 
                 scroll_area.show_rows(ui, row_height, filtered.len(), |ui, row_range| {
                     for row_idx in row_range {
-                        let (ch_idx, name, page_count) = filtered[row_idx];
-                        let is_active = ch_idx == active_ch_idx;
+                        let (ch_idx, name, right_badge) = &filtered[row_idx];
+                        let is_active = *ch_idx == active_ch_idx;
                         let bg = if is_active {
                             pal.accent.gamma_multiply(if pal.dark { 0.24 } else { 0.16 })
                         } else {
@@ -1192,13 +1699,13 @@ impl ComicFlowApp {
                         ui.painter().text(
                             Pos2::new(inner.right(), inner.center().y),
                             egui::Align2::RIGHT_CENTER,
-                            format!("{page_count}p"),
+                            right_badge,
                             FontId::proportional(11.5),
                             pal.text_muted,
                         );
 
                         if resp.clicked() {
-                            jump_target = Some(ch_idx);
+                            jump_target = Some(*ch_idx);
                         }
                     }
                 });
@@ -1213,6 +1720,78 @@ impl ComicFlowApp {
     }
 
     fn render_bottom_hud(&mut self, ctx: &Context, viewport_h: f64) {
+        let pal = self.palette;
+
+        if let Some(doc) = &self.ebook {
+            let total_ch = doc.chapters.len();
+            if total_ch == 0 {
+                return;
+            }
+            let cur_idx = self.ebook_chapter_idx.min(total_ch - 1);
+            let ch_title = elide_text(&doc.chapters[cur_idx].title, 36);
+            let mut slider_ch = cur_idx + 1;
+            let ch_scroll_frac = if self.ebook_max_scroll_y > 1.0 {
+                (self.ebook_scroll_y / self.ebook_max_scroll_y).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let overall_pct = (((cur_idx as f32 + ch_scroll_frac) / total_ch as f32) * 100.0)
+                .clamp(0.0, 100.0);
+            let mut jump_to: Option<usize> = None;
+
+            egui::TopBottomPanel::bottom("bottom_hud")
+                .exact_height(BOTTOM_BAR_HEIGHT)
+                .frame(
+                    Frame::NONE
+                        .fill(pal.bar_bg)
+                        .inner_margin(Margin::symmetric(14, 6))
+                        .stroke(Stroke::new(1.0_f32, pal.border)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.label(
+                            RichText::new(format!("{ch_title}  ·  Ch {} / {total_ch}", cur_idx + 1))
+                                .size(12.5)
+                                .color(pal.text_primary),
+                        );
+
+                        ui.add_space(12.0);
+                        let avail = (ui.available_width() - 250.0).clamp(100.0, 520.0);
+                        ui.spacing_mut().slider_width = avail;
+                        if ui
+                            .add(
+                                Slider::new(&mut slider_ch, 1..=total_ch)
+                                    .show_value(false)
+                                    .trailing_fill(true),
+                            )
+                            .changed()
+                        {
+                            jump_to = Some(slider_ch.saturating_sub(1));
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            let pt = self.state.ebook_font_size.round() as i32;
+                            ui.label(
+                                RichText::new(format!("{pt} pt"))
+                                    .size(12.0)
+                                    .color(pal.accent),
+                            );
+                            ui.separator();
+                            ui.label(
+                                RichText::new(format!("{overall_pct:.1}%"))
+                                    .size(12.0)
+                                    .color(pal.text_muted),
+                            );
+                        });
+                    });
+                });
+
+            if let Some(target_idx) = jump_to {
+                self.jump_to_chapter(target_idx, viewport_h);
+            }
+            return;
+        }
+
         let Some(lib) = &self.library else {
             return;
         };
@@ -1302,7 +1881,7 @@ impl ComicFlowApp {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-16.0, TOP_BAR_HEIGHT + 8.0))
-            .fixed_size(Vec2::new(310.0, 395.0))
+            .fixed_size(Vec2::new(320.0, 440.0))
             .frame(
                 Frame::window(&ctx.style())
                     .fill(pal.panel_bg)
@@ -1321,119 +1900,189 @@ impl ComicFlowApp {
                 ui.separator();
                 ui.add_space(4.0);
 
-                ui.label(RichText::new("Theme").size(12.5).color(pal.text_muted));
-                ui.horizontal(|ui| {
-                    for theme in [
-                        ReaderTheme::Charcoal,
-                        ReaderTheme::OledBlack,
-                        ReaderTheme::Sepia,
-                    ] {
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Theme").size(12.5).color(pal.text_muted));
+                        ui.horizontal(|ui| {
+                            for theme in [
+                                ReaderTheme::Charcoal,
+                                ReaderTheme::OledBlack,
+                                ReaderTheme::Sepia,
+                            ] {
+                                if ui
+                                    .selectable_label(self.state.theme == theme, theme.label())
+                                    .clicked()
+                                {
+                                    theme_changed = Some(theme);
+                                }
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Page Gap").size(12.5).color(pal.text_muted));
+                        ui.horizontal(|ui| {
+                            for gap in [0.0_f32, 8.0, 16.0] {
+                                let selected = (self.state.page_gap - gap).abs() < 0.5;
+                                if ui
+                                    .selectable_label(selected, format!("{} px", gap as i32))
+                                    .clicked()
+                                {
+                                    gap_changed = Some(gap);
+                                }
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Scroll Speed")
+                                    .size(12.5)
+                                    .color(pal.text_muted),
+                            );
+                            let mut speed = self.state.scroll_speed;
+                            if ui
+                                .add(Slider::new(&mut speed, 0.3..=3.0).fixed_decimals(1))
+                                .changed()
+                            {
+                                self.state.scroll_speed = speed;
+                                self.mark_state_dirty();
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Auto-Scroll (px/s)")
+                                    .size(12.5)
+                                    .color(pal.text_muted),
+                            );
+                            let mut auto_spd = self.state.auto_scroll_speed;
+                            if ui
+                                .add(
+                                    Slider::new(
+                                        &mut auto_spd,
+                                        MIN_AUTO_SCROLL_SPEED..=MAX_AUTO_SCROLL_SPEED,
+                                    )
+                                    .step_by(5.0)
+                                    .fixed_decimals(0),
+                                )
+                                .changed()
+                            {
+                                self.state.auto_scroll_speed = auto_spd;
+                                self.mark_state_dirty();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            for (label, preset) in [
+                                ("Slow", 80.0_f32),
+                                ("Normal", 140.0_f32),
+                                ("Fast", 240.0_f32),
+                                ("Turbo", 400.0_f32),
+                            ] {
+                                let selected =
+                                    (self.state.auto_scroll_speed - preset).abs() < 1.0;
+                                if ui.selectable_label(selected, label).clicked() {
+                                    self.state.auto_scroll_speed = preset;
+                                    self.mark_state_dirty();
+                                }
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.label(
+                            RichText::new("Ebook Typography")
+                                .strong()
+                                .size(12.5)
+                                .color(pal.text_primary),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Font Size").size(12.0).color(pal.text_muted));
+                            let mut fs = self.state.ebook_font_size;
+                            if ui
+                                .add(
+                                    Slider::new(&mut fs, MIN_EBOOK_FONT_SIZE..=MAX_EBOOK_FONT_SIZE)
+                                        .step_by(1.0)
+                                        .fixed_decimals(0)
+                                        .suffix(" pt"),
+                                )
+                                .changed()
+                            {
+                                self.state.ebook_font_size = fs;
+                                self.mark_state_dirty();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Line Height")
+                                    .size(12.0)
+                                    .color(pal.text_muted),
+                            );
+                            let mut lh = self.state.ebook_line_height;
+                            if ui
+                                .add(
+                                    Slider::new(&mut lh, 1.2..=2.4)
+                                        .step_by(0.05)
+                                        .fixed_decimals(2),
+                                )
+                                .changed()
+                            {
+                                self.state.ebook_line_height = lh;
+                                self.mark_state_dirty();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Column Width")
+                                    .size(12.0)
+                                    .color(pal.text_muted),
+                            );
+                            let mut cw = self.state.ebook_column_width;
+                            if ui
+                                .add(
+                                    Slider::new(&mut cw, 460.0..=1300.0)
+                                        .step_by(20.0)
+                                        .fixed_decimals(0)
+                                        .suffix(" px"),
+                                )
+                                .changed()
+                            {
+                                self.state.ebook_column_width = cw;
+                                self.mark_state_dirty();
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        let mut banners = self.state.show_chapter_banners;
                         if ui
-                            .selectable_label(self.state.theme == theme, theme.label())
-                            .clicked()
+                            .checkbox(&mut banners, "Show chapter divider banners")
+                            .changed()
                         {
-                            theme_changed = Some(theme);
+                            self.state.show_chapter_banners = banners;
+                            banners_toggled = true;
                         }
-                    }
-                });
 
-                ui.add_space(6.0);
-                ui.label(RichText::new("Page Gap").size(12.5).color(pal.text_muted));
-                ui.horizontal(|ui| {
-                    for gap in [0.0_f32, 8.0, 16.0] {
-                        let selected = (self.state.page_gap - gap).abs() < 0.5;
-                        if ui
-                            .selectable_label(selected, format!("{} px", gap as i32))
-                            .clicked()
-                        {
-                            gap_changed = Some(gap);
-                        }
-                    }
-                });
-
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Scroll Speed").size(12.5).color(pal.text_muted));
-                    let mut speed = self.state.scroll_speed;
-                    if ui
-                        .add(Slider::new(&mut speed, 0.3..=3.0).fixed_decimals(1))
-                        .changed()
-                    {
-                        self.state.scroll_speed = speed;
-                        self.mark_state_dirty();
-                    }
-                });
-
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Auto-Scroll (px/s)")
-                            .size(12.5)
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!(
+                                "Cache: {} pages ({:.1} MB)",
+                                self.loader.cached_count(),
+                                self.loader.cached_megabytes()
+                            ))
+                            .size(11.5)
                             .color(pal.text_muted),
-                    );
-                    let mut auto_spd = self.state.auto_scroll_speed;
-                    if ui
-                        .add(
-                            Slider::new(
-                                &mut auto_spd,
-                                MIN_AUTO_SCROLL_SPEED..=MAX_AUTO_SCROLL_SPEED,
-                            )
-                            .step_by(5.0)
-                            .fixed_decimals(0),
-                        )
-                        .changed()
-                    {
-                        self.state.auto_scroll_speed = auto_spd;
-                        self.mark_state_dirty();
-                    }
-                });
-                ui.horizontal(|ui| {
-                    for (label, preset) in [
-                        ("Slow", 80.0_f32),
-                        ("Normal", 140.0_f32),
-                        ("Fast", 240.0_f32),
-                        ("Turbo", 400.0_f32),
-                    ] {
-                        let selected = (self.state.auto_scroll_speed - preset).abs() < 1.0;
-                        if ui.selectable_label(selected, label).clicked() {
-                            self.state.auto_scroll_speed = preset;
-                            self.mark_state_dirty();
-                        }
-                    }
-                });
+                        );
 
-                ui.add_space(6.0);
-                let mut banners = self.state.show_chapter_banners;
-                if ui
-                    .checkbox(&mut banners, "Show chapter divider banners")
-                    .changed()
-                {
-                    self.state.show_chapter_banners = banners;
-                    banners_toggled = true;
-                }
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.label(
-                    RichText::new(format!(
-                        "Cache: {} pages ({:.1} MB)",
-                        self.loader.cached_count(),
-                        self.loader.cached_megabytes()
-                    ))
-                    .size(11.5)
-                    .color(pal.text_muted),
-                );
-
-                if !self.state.recent_folders.is_empty() {
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("Recent Folders")
-                            .size(12.5)
-                            .color(pal.text_muted),
-                    );
-                    ScrollArea::vertical()
-                        .max_height(110.0)
-                        .show(ui, |ui| {
+                        if !self.state.recent_folders.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("Recent Items")
+                                    .size(12.5)
+                                    .color(pal.text_muted),
+                            );
                             for path in &self.state.recent_folders {
                                 let label = path
                                     .file_name()
@@ -1447,8 +2096,8 @@ impl ComicFlowApp {
                                     open_recent = Some(path.clone());
                                 }
                             }
-                        });
-                }
+                        }
+                    });
             });
 
         if close_requested {
@@ -1469,7 +2118,11 @@ impl ComicFlowApp {
             self.mark_state_dirty();
         }
         if let Some(path) = open_recent {
-            self.open_folder(path, ctx);
+            if path.is_file() && is_supported_ebook(&path) {
+                self.open_ebook(path, ctx);
+            } else {
+                self.open_folder(path, ctx);
+            }
         }
     }
 
@@ -1483,7 +2136,7 @@ impl ComicFlowApp {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(460.0, 460.0))
+            .fixed_size(Vec2::new(480.0, 485.0))
             .frame(
                 Frame::window(&ctx.style())
                     .fill(pal.panel_bg)
@@ -1492,23 +2145,23 @@ impl ComicFlowApp {
             )
             .show(ctx, |ui| {
                 let rows = [
-                    ("Ctrl + Wheel / + / -", "Zoom in / out (locked across chapters)"),
-                    ("0", "Reset zoom to mode default"),
+                    ("Ctrl + Wheel / + / -", "Zoom (Comics) or Font Size (Ebooks)"),
+                    ("0", "Reset zoom / font size to default"),
                     ("1 / 2 / 3 / 4", "Fit Width / Fit Height / Fit Page / 100%"),
                     ("Wheel / Up / Down / W / S", "Smooth scroll or vertical pan"),
                     ("Shift + Wheel / Drag", "Pan zoomed page horizontally/vertically"),
-                    ("Left / Right / A / D", "Prev/Next page (Single) or chapter (Scroll)"),
+                    ("Left / Right / A / D", "Prev/Next page (Single) or chapter"),
                     ("[ / ]", "Previous / Next chapter"),
-                    ("Space / PageDown / PageUp", "Advance or go back smoothly"),
-                    ("Home / End", "First / last page of current chapter"),
-                    ("L", "Toggle Comic Library / Reader"),
+                    ("Space / PageDown / PageUp", "Pause Auto-Scroll or advance/back"),
+                    ("Home / End", "Top / bottom of chapter"),
+                    ("L", "Toggle Library / Reader"),
                     ("M", "Toggle Continuous Scroll / Single Page"),
                     ("P", "Toggle Auto-Scroll hands-free reading"),
                     (", / .", "Decrease / Increase Auto-Scroll speed"),
                     ("B", "Toggle chapter sidebar"),
                     ("H / Double-Click", "Toggle Zen mode (auto-hide bars)"),
                     ("F11 / F", "Toggle fullscreen"),
-                    ("Ctrl + O", "Open comic folder (or drag & drop)"),
+                    ("Ctrl + O / Ctrl+Shift+O", "Open Comic Folder / Open Ebook File"),
                 ];
                 egui::Grid::new("shortcuts_grid")
                     .num_columns(2)
@@ -1814,67 +2467,7 @@ impl ComicFlowApp {
                 }
 
                 // Floating Auto-Scroll control pill
-                if self.auto_scroll_active {
-                    let bottom_bar_visible = !self.zen_mode
-                        || ctx.input(|i| {
-                            i.pointer
-                                .hover_pos()
-                                .map(|p| p.y >= ctx.screen_rect().bottom() - 52.0)
-                                .unwrap_or(false)
-                        });
-                    let bottom_offset = if bottom_bar_visible {
-                        -(BOTTOM_BAR_HEIGHT + 14.0)
-                    } else {
-                        -16.0
-                    };
-                    egui::Area::new(egui::Id::new("auto_scroll_pill"))
-                        .order(egui::Order::Foreground)
-                        .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-24.0, bottom_offset))
-                        .show(ctx, |ui| {
-                            Frame::NONE
-                                .fill(pal.bar_bg.gamma_multiply(0.92))
-                                .stroke(Stroke::new(1.0_f32, pal.accent.gamma_multiply(0.75)))
-                                .corner_radius(CornerRadius::same(16))
-                                .inner_margin(Margin::symmetric(10, 5))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        let spd = self.state.auto_scroll_speed.round() as i32;
-                                        ui.label(
-                                            RichText::new(format!("▶ {spd} px/s"))
-                                                .strong()
-                                                .size(12.5)
-                                                .color(pal.accent),
-                                        );
-                                        if ui
-                                            .small_button("-")
-                                            .on_hover_text("Slower (,)")
-                                            .clicked()
-                                        {
-                                            self.adjust_auto_scroll_speed(-25.0);
-                                        }
-                                        if ui
-                                            .small_button("+")
-                                            .on_hover_text("Faster (.)")
-                                            .clicked()
-                                        {
-                                            self.adjust_auto_scroll_speed(25.0);
-                                        }
-                                        if ui
-                                            .small_button("⏸")
-                                            .on_hover_text("Pause Auto-Scroll (P / Space)")
-                                            .clicked()
-                                        {
-                                            self.auto_scroll_active = false;
-                                            self.chapter_toast = Some((
-                                                "Auto-Scroll Paused".to_string(),
-                                                Instant::now(),
-                                            ));
-                                        }
-                                    });
-                                });
-                        });
-                }
+                self.render_auto_scroll_pill(ctx);
 
                 // Drag & drop hover overlay
                 let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
@@ -2105,16 +2698,364 @@ impl ComicFlowApp {
         }
     }
 
+    fn render_auto_scroll_pill(&mut self, ctx: &Context) {
+        if !self.auto_scroll_active {
+            return;
+        }
+        let pal = self.palette;
+        let bottom_bar_visible = !self.zen_mode
+            || ctx.input(|i| {
+                i.pointer
+                    .hover_pos()
+                    .map(|p| p.y >= ctx.screen_rect().bottom() - 52.0)
+                    .unwrap_or(false)
+            });
+        let bottom_offset = if bottom_bar_visible {
+            -(BOTTOM_BAR_HEIGHT + 14.0)
+        } else {
+            -16.0
+        };
+        egui::Area::new(egui::Id::new("auto_scroll_pill"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-24.0, bottom_offset))
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(pal.bar_bg.gamma_multiply(0.92))
+                    .stroke(Stroke::new(1.0_f32, pal.accent.gamma_multiply(0.75)))
+                    .corner_radius(CornerRadius::same(16))
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let spd = self.state.auto_scroll_speed.round() as i32;
+                            ui.label(
+                                RichText::new(format!("▶ {spd} px/s"))
+                                    .strong()
+                                    .size(12.5)
+                                    .color(pal.accent),
+                            );
+                            if ui
+                                .small_button("-")
+                                .on_hover_text("Slower (,)")
+                                .clicked()
+                            {
+                                self.adjust_auto_scroll_speed(-25.0);
+                            }
+                            if ui
+                                .small_button("+")
+                                .on_hover_text("Faster (.)")
+                                .clicked()
+                            {
+                                self.adjust_auto_scroll_speed(25.0);
+                            }
+                            if ui
+                                .small_button("⏸")
+                                .on_hover_text("Pause Auto-Scroll (P / Space)")
+                                .clicked()
+                            {
+                                self.auto_scroll_active = false;
+                                self.chapter_toast =
+                                    Some(("Auto-Scroll Paused".to_string(), Instant::now()));
+                            }
+                        });
+                    });
+            });
+    }
+
+    fn render_ebook_canvas(&mut self, ctx: &Context, dt: f32) {
+        let pal = self.palette;
+        let mut jump_chapter: Option<usize> = None;
+        let mut font_delta: Option<f32> = None;
+
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(pal.canvas_bg))
+            .show(ctx, |ui| {
+                let Some(doc) = &self.ebook else {
+                    self.render_welcome_screen(ui, ctx);
+                    return;
+                };
+                let ch_count = doc.chapters.len();
+                if ch_count == 0 {
+                    return;
+                }
+                let ch_idx = self.ebook_chapter_idx.min(ch_count - 1);
+                let chapter = &doc.chapters[ch_idx];
+                let prev_title = ch_idx
+                    .checked_sub(1)
+                    .and_then(|i| doc.chapters.get(i))
+                    .map(|c| c.title.clone());
+                let next_title = doc.chapters.get(ch_idx + 1).map(|c| c.title.clone());
+
+                let canvas_rect = ui.available_rect_before_wrap();
+
+                // Font zoom via Ctrl + Wheel
+                let pointer_in_canvas = ctx
+                    .input(|i| i.pointer.hover_pos())
+                    .map(|p| canvas_rect.contains(p))
+                    .unwrap_or(false);
+                if !self.show_shortcuts && pointer_in_canvas {
+                    let (zoom_delta, raw_scroll, ctrl_held) =
+                        ctx.input(|i| (i.zoom_delta(), i.raw_scroll_delta, i.modifiers.ctrl));
+                    if (zoom_delta - 1.0).abs() > 1e-3 {
+                        font_delta = Some(if zoom_delta > 1.0 { 1.0 } else { -1.0 });
+                    } else if ctrl_held && raw_scroll.y.abs() > 0.1 {
+                        font_delta = Some(if raw_scroll.y > 0.0 { 1.0 } else { -1.0 });
+                    }
+                }
+
+                // Auto-Scroll progression across chapters
+                if self.auto_scroll_active {
+                    let delta = self.state.auto_scroll_speed * dt;
+                    if self.ebook_max_scroll_y > 1.0
+                        && self.ebook_scroll_y < self.ebook_max_scroll_y - 0.5
+                    {
+                        self.ebook_scroll_y =
+                            (self.ebook_scroll_y + delta).min(self.ebook_max_scroll_y);
+                        self.ebook_scroll_dirty = true;
+                        ctx.request_repaint();
+                    } else if self.ebook_pending_scroll_frac.is_none() {
+                        if ch_idx + 1 < ch_count {
+                            jump_chapter = Some(ch_idx + 1);
+                            ctx.request_repaint();
+                        } else {
+                            self.auto_scroll_active = false;
+                            self.chapter_toast =
+                                Some(("Reached end of book".to_string(), Instant::now()));
+                        }
+                    }
+                }
+
+                let avail_w = canvas_rect.width().max(260.0);
+                let col_w = self.state.ebook_column_width.min((avail_w - 48.0).max(240.0));
+                let side_pad = ((avail_w - col_w) * 0.5).max(16.0);
+                let font_size = self.state.ebook_font_size;
+                let line_h = font_size * self.state.ebook_line_height;
+
+                let mut scroll_area = ScrollArea::vertical()
+                    .id_salt(("ebook_reader_scroll", ch_idx))
+                    .auto_shrink([false, false]);
+                if self.ebook_scroll_dirty {
+                    scroll_area = scroll_area.vertical_scroll_offset(self.ebook_scroll_y);
+                    self.ebook_scroll_dirty = false;
+                }
+
+                let scroll_out = scroll_area.show(ui, |ui| {
+                    ui.add_space(28.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(side_pad);
+                        ui.vertical(|ui| {
+                            ui.set_width(col_w);
+
+                            if let Some(prev) = &prev_title {
+                                if ui
+                                    .small_button(format!("← {}", elide_text(prev, 32)))
+                                    .clicked()
+                                {
+                                    jump_chapter = Some(ch_idx - 1);
+                                }
+                                ui.add_space(10.0);
+                            }
+
+                            ui.label(
+                                RichText::new(&chapter.title)
+                                    .strong()
+                                    .size((font_size * 1.45).clamp(20.0, 54.0))
+                                    .color(pal.accent),
+                            );
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(14.0);
+
+                            for block in &chapter.blocks {
+                                match block {
+                                    TextBlock::Heading { level, text } => {
+                                        let mult = match level {
+                                            1 => 1.45,
+                                            2 => 1.25,
+                                            _ => 1.12,
+                                        };
+                                        ui.add_space(8.0);
+                                        let mut job = egui::text::LayoutJob::default();
+                                        job.wrap.max_width = col_w;
+                                        job.append(
+                                            text,
+                                            0.0,
+                                            egui::TextFormat {
+                                                font_id: FontId::proportional(font_size * mult),
+                                                color: pal.text_primary,
+                                                line_height: Some(font_size * mult * 1.3),
+                                                ..Default::default()
+                                            },
+                                        );
+                                        ui.label(job);
+                                        ui.add_space(10.0);
+                                    }
+                                    TextBlock::Paragraph(text) => {
+                                        let mut job = egui::text::LayoutJob::default();
+                                        job.wrap.max_width = col_w;
+                                        job.append(
+                                            text,
+                                            0.0,
+                                            egui::TextFormat {
+                                                font_id: FontId::proportional(font_size),
+                                                color: pal.text_primary,
+                                                line_height: Some(line_h),
+                                                ..Default::default()
+                                            },
+                                        );
+                                        ui.label(job);
+                                        ui.add_space((font_size * 0.68).max(10.0));
+                                    }
+                                    TextBlock::Quote(text) => {
+                                        Frame::NONE
+                                            .fill(pal.panel_bg)
+                                            .stroke(Stroke::new(1.0_f32, pal.border))
+                                            .corner_radius(CornerRadius::same(6))
+                                            .inner_margin(Margin::symmetric(14, 10))
+                                            .show(ui, |ui| {
+                                                let mut job = egui::text::LayoutJob::default();
+                                                job.wrap.max_width = (col_w - 30.0).max(160.0);
+                                                job.append(
+                                                    text,
+                                                    0.0,
+                                                    egui::TextFormat {
+                                                        font_id: FontId::proportional(
+                                                            font_size * 0.95,
+                                                        ),
+                                                        color: pal.text_muted,
+                                                        line_height: Some(line_h * 0.95),
+                                                        ..Default::default()
+                                                    },
+                                                );
+                                                ui.label(job);
+                                            });
+                                        ui.add_space((font_size * 0.68).max(10.0));
+                                    }
+                                    TextBlock::Divider => {
+                                        ui.add_space(8.0);
+                                        ui.separator();
+                                        ui.add_space(12.0);
+                                    }
+                                }
+                            }
+
+                            ui.add_space(20.0);
+                            ui.separator();
+                            ui.add_space(14.0);
+
+                            ui.horizontal(|ui| {
+                                if let Some(prev) = &prev_title {
+                                    if ui
+                                        .button(format!("← Prev: {}", elide_text(prev, 22)))
+                                        .clicked()
+                                    {
+                                        jump_chapter = Some(ch_idx - 1);
+                                    }
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    if let Some(next) = &next_title {
+                                        if ui
+                                            .button(
+                                                RichText::new(format!(
+                                                    "Next: {} →",
+                                                    elide_text(next, 24)
+                                                ))
+                                                .strong()
+                                                .color(pal.accent),
+                                            )
+                                            .clicked()
+                                        {
+                                            jump_chapter = Some(ch_idx + 1);
+                                        }
+                                    } else {
+                                        ui.label(
+                                            RichText::new("End of Book")
+                                                .size(13.0)
+                                                .color(pal.text_muted),
+                                        );
+                                    }
+                                });
+                            });
+                            ui.add_space(44.0);
+                        });
+                    });
+                });
+
+                let max_scroll =
+                    (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
+                self.ebook_max_scroll_y = max_scroll;
+                if let Some(frac) = self.ebook_pending_scroll_frac.take() {
+                    self.ebook_scroll_y = (frac * max_scroll).clamp(0.0, max_scroll);
+                    self.ebook_scroll_dirty = true;
+                    ctx.request_repaint();
+                } else {
+                    self.ebook_scroll_y = scroll_out.state.offset.y.clamp(0.0, max_scroll);
+                }
+
+                // Double-click canvas background toggles Zen mode
+                if pointer_in_canvas
+                    && ctx.input(|i| {
+                        i.pointer.button_double_clicked(egui::PointerButton::Primary)
+                    })
+                {
+                    self.zen_mode = !self.zen_mode;
+                }
+
+                if !draw_toast_pill(
+                    ctx,
+                    ui.painter(),
+                    Pos2::new(canvas_rect.center().x, canvas_rect.top() + 30.0),
+                    &self.chapter_toast,
+                    &pal,
+                ) {
+                    self.chapter_toast = None;
+                }
+
+                self.render_auto_scroll_pill(ctx);
+
+                if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+                    let painter = ui.painter();
+                    painter.rect_filled(
+                        canvas_rect,
+                        CornerRadius::ZERO,
+                        pal.accent.gamma_multiply(0.14),
+                    );
+                    painter.rect_stroke(
+                        canvas_rect.shrink(12.0),
+                        CornerRadius::same(12),
+                        Stroke::new(2.0_f32, pal.accent),
+                        StrokeKind::Inside,
+                    );
+                    painter.text(
+                        canvas_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Drop comic folder or ebook file here to open",
+                        FontId::proportional(20.0),
+                        pal.text_primary,
+                    );
+                }
+            });
+
+        if let Some(d) = font_delta {
+            self.adjust_ebook_font_size(self.state.ebook_font_size + d);
+        }
+        if let Some(target_ch) = jump_chapter {
+            self.jump_to_chapter(target_ch, 800.0);
+        }
+    }
+
     fn render_library_view(&mut self, ctx: &Context) {
         self.cover_loader.drain_events(ctx);
         let pal = self.palette;
 
-        let mut open_target: Option<PathBuf> = None;
+        let mut open_target: Option<(PathBuf, MediaKind)> = None;
         let mut remove_target: Option<PathBuf> = None;
         let mut continue_reading = false;
         let mut trigger_add = false;
+        let mut trigger_add_ebook = false;
         let mut trigger_scan = false;
         let mut sort_update: Option<LibrarySort> = None;
+        let mut kind_update: Option<LibraryFilterKind> = None;
 
         egui::CentralPanel::default()
             .frame(
@@ -2123,25 +3064,26 @@ impl ComicFlowApp {
                     .inner_margin(Margin::symmetric(24, 18)),
             )
             .show(ctx, |ui| {
-                let total_comics = self.state.library_entries.len();
-                let total_chapters: usize = self
+                let total_items = self.state.library_entries.len();
+                let comic_count = self
                     .state
                     .library_entries
                     .iter()
-                    .map(|e| e.chapter_count)
-                    .sum();
+                    .filter(|e| e.kind == MediaKind::ComicFolder)
+                    .count();
+                let ebook_count = total_items.saturating_sub(comic_count);
 
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(
-                            RichText::new("Comic Library")
+                            RichText::new("Library")
                                 .strong()
                                 .size(22.0)
                                 .color(pal.text_primary),
                         );
                         ui.label(
                             RichText::new(format!(
-                                "{total_comics} comics · {total_chapters} chapters"
+                                "{total_items} items · {comic_count} comics · {ebook_count} ebooks"
                             ))
                             .size(12.5)
                             .color(pal.text_muted),
@@ -2149,14 +3091,14 @@ impl ComicFlowApp {
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.spacing_mut().item_spacing.x = 7.0;
 
-                        if let Some(lib) = &self.library {
+                        if let Some(active_title) = self.active_media_title() {
                             if ui
                                 .button(
                                     RichText::new(format!(
                                         "Continue: {} →",
-                                        elide_text(&lib.title, 22)
+                                        elide_text(active_title, 20)
                                     ))
                                     .strong()
                                     .color(pal.accent),
@@ -2182,13 +3124,27 @@ impl ComicFlowApp {
                         }
 
                         ui.separator();
+                        for kf in [
+                            LibraryFilterKind::Ebooks,
+                            LibraryFilterKind::Comics,
+                            LibraryFilterKind::All,
+                        ] {
+                            if ui
+                                .selectable_label(self.library_filter_kind == kf, kf.label())
+                                .clicked()
+                            {
+                                kind_update = Some(kf);
+                            }
+                        }
+
+                        ui.separator();
                         if !self.library_filter.is_empty() && ui.small_button("×").clicked() {
                             self.library_filter.clear();
                         }
                         ui.add(
                             egui::TextEdit::singleline(&mut self.library_filter)
-                                .hint_text("Search comics...")
-                                .desired_width(190.0),
+                                .hint_text("Search library...")
+                                .desired_width(170.0),
                         );
                     });
                 });
@@ -2206,7 +3162,10 @@ impl ComicFlowApp {
 
                 let entries: Vec<LibraryEntry> = self
                     .state
-                    .sorted_library_entries(&self.library_filter)
+                    .sorted_library_entries_filtered(
+                        &self.library_filter,
+                        self.library_filter_kind,
+                    )
                     .into_iter()
                     .cloned()
                     .collect();
@@ -2219,12 +3178,12 @@ impl ComicFlowApp {
                             .corner_radius(CornerRadius::same(12))
                             .inner_margin(Margin::same(28))
                             .show(ui, |ui| {
-                                ui.set_max_width(460.0);
+                                ui.set_max_width(480.0);
                                 ui.vertical_centered(|ui| {
-                                    let heading = if total_comics == 0 {
-                                        "Your Comic Library is Empty"
+                                    let heading = if total_items == 0 {
+                                        "Your Library is Empty"
                                     } else {
-                                        "No Matching Comics Found"
+                                        "No Matching Comics or Ebooks Found"
                                     };
                                     ui.label(
                                         RichText::new(heading)
@@ -2234,16 +3193,19 @@ impl ComicFlowApp {
                                     );
                                     ui.add_space(8.0);
                                     ui.label(
-                                        RichText::new("Add a comic folder or scan a parent folder containing multiple series.")
+                                        RichText::new("Add a comic folder, open an EPUB/PRC/MOBI/TXT ebook, or scan a folder.")
                                             .size(13.0)
                                             .color(pal.text_muted),
                                     );
                                     ui.add_space(16.0);
                                     ui.horizontal(|ui| {
-                                        if ui.button("  + Add Comic Folder  ").clicked() {
+                                        if ui.button("  + Add Comic  ").clicked() {
                                             trigger_add = true;
                                         }
-                                        if ui.button("  Scan Parent Folder  ").clicked() {
+                                        if ui.button("  + Add Ebook  ").clicked() {
+                                            trigger_add_ebook = true;
+                                        }
+                                        if ui.button("  Scan Folder  ").clicked() {
                                             trigger_scan = true;
                                         }
                                     });
@@ -2260,7 +3222,12 @@ impl ComicFlowApp {
                     let active_key = self
                         .library
                         .as_ref()
-                        .map(|l| normalize_series_key(&l.root_path));
+                        .map(|l| normalize_series_key(&l.root_path))
+                        .or_else(|| {
+                            self.ebook
+                                .as_ref()
+                                .map(|e| normalize_series_key(&e.file_path))
+                        });
 
                     ScrollArea::vertical()
                         .id_salt("library_grid_scroll")
@@ -2338,10 +3305,18 @@ impl ComicFlowApp {
                                             );
                                         }
 
-                                        // Top-left chapter badge
-                                        let badge_text = format!("{} ch", entry.chapter_count);
+                                        // Top-left format / chapter badge
+                                        let badge_text = if entry.kind == MediaKind::EbookFile {
+                                            let fmt = entry
+                                                .format_badge
+                                                .as_deref()
+                                                .unwrap_or("EBOOK");
+                                            format!("{fmt} · {} ch", entry.chapter_count)
+                                        } else {
+                                            format!("{} ch", entry.chapter_count)
+                                        };
                                         let badge_w =
-                                            (badge_text.len() as f32 * 6.8 + 14.0).max(42.0);
+                                            (badge_text.len() as f32 * 6.4 + 14.0).max(46.0);
                                         let badge_rect = Rect::from_min_size(
                                             Pos2::new(
                                                 cover_rect.left() + 8.0,
@@ -2384,8 +3359,18 @@ impl ComicFlowApp {
                                         }
 
                                         // Progress bar directly below cover
+                                        let is_ebook = entry.kind == MediaKind::EbookFile;
                                         let progress_ratio = if let Some(prog) = &progress {
-                                            if entry.page_count > 0 {
+                                            if is_ebook {
+                                                if entry.chapter_count > 0 {
+                                                    ((prog.global_page as f32
+                                                        + prog.intra_page_offset.clamp(0.0, 1.0))
+                                                        / entry.chapter_count as f32)
+                                                        .clamp(0.0, 1.0)
+                                                } else {
+                                                    0.0
+                                                }
+                                            } else if entry.page_count > 0 {
                                                 ((prog.global_page + 1) as f32
                                                     / entry.page_count as f32)
                                                     .clamp(0.0, 1.0)
@@ -2398,8 +3383,14 @@ impl ComicFlowApp {
                                         let is_completed = progress
                                             .as_ref()
                                             .map(|p| {
-                                                entry.page_count > 0
-                                                    && p.global_page + 1 >= entry.page_count
+                                                if is_ebook {
+                                                    entry.chapter_count > 0
+                                                        && p.global_page + 1 >= entry.chapter_count
+                                                        && p.intra_page_offset >= 0.90
+                                                } else {
+                                                    entry.page_count > 0
+                                                        && p.global_page + 1 >= entry.page_count
+                                                }
                                             })
                                             .unwrap_or(false);
 
@@ -2445,7 +3436,11 @@ impl ComicFlowApp {
 
                                         let (sub_text, sub_col) = if !exists {
                                             (
-                                                "Folder unavailable".to_string(),
+                                                if is_ebook {
+                                                    "File unavailable".to_string()
+                                                } else {
+                                                    "Folder unavailable".to_string()
+                                                },
                                                 Color32::from_rgb(248, 113, 113),
                                             )
                                         } else if is_completed {
@@ -2456,7 +3451,13 @@ impl ComicFlowApp {
                                         } else if let Some(prog) = &progress {
                                             let pct = (progress_ratio * 100.0).round() as i32;
                                             let ch_short = elide_text(&prog.chapter_name, 13);
-                                            let page_lbl = if prog.chapter_page_count > 0 {
+                                            let page_lbl = if is_ebook {
+                                                format!(
+                                                    "{ch_short} · Ch {}/{} ({pct}%)",
+                                                    prog.global_page + 1,
+                                                    entry.chapter_count.max(1)
+                                                )
+                                            } else if prog.chapter_page_count > 0 {
                                                 format!(
                                                     "{ch_short} · {}/{} ({pct}%)",
                                                     prog.page_in_chapter + 1,
@@ -2469,6 +3470,16 @@ impl ComicFlowApp {
                                                 )
                                             };
                                             (page_lbl, pal.text_muted)
+                                        } else if let Some(author) = &entry.author {
+                                            (
+                                                format!("Unread · {}", elide_text(author, 18)),
+                                                pal.text_muted,
+                                            )
+                                        } else if is_ebook {
+                                            (
+                                                format!("Unread · {} chapters", entry.chapter_count),
+                                                pal.text_muted,
+                                            )
                                         } else {
                                             (
                                                 format!("Unread · {} pages", entry.page_count),
@@ -2519,7 +3530,8 @@ impl ComicFlowApp {
                                         if remove_clicked {
                                             remove_target = Some(entry.root_path.clone());
                                         } else if card_clicked {
-                                            open_target = Some(entry.root_path.clone());
+                                            open_target =
+                                                Some((entry.root_path.clone(), entry.kind));
                                         }
                                     }
                                 });
@@ -2554,7 +3566,7 @@ impl ComicFlowApp {
                     painter.text(
                         panel_rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        "Drop comic or parent folders here to add to Library",
+                        "Drop comic folders or ebook files here to add to Library",
                         FontId::proportional(20.0),
                         pal.text_primary,
                     );
@@ -2565,11 +3577,17 @@ impl ComicFlowApp {
             self.state.library_sort = sort;
             self.mark_state_dirty();
         }
+        if let Some(kf) = kind_update {
+            self.library_filter_kind = kf;
+        }
         if continue_reading {
             self.switch_to_reader(ctx);
         }
         if trigger_add {
             self.open_folder_dialog(ctx);
+        }
+        if trigger_add_ebook {
+            self.open_ebook_dialog(ctx);
         }
         if trigger_scan {
             self.scan_parent_folder_dialog(ctx);
@@ -2580,8 +3598,12 @@ impl ComicFlowApp {
             self.state.remove_library_entry(&path);
             self.mark_state_dirty();
         }
-        if let Some(path) = open_target {
-            self.open_folder(path, ctx);
+        if let Some((path, kind)) = open_target {
+            if kind == MediaKind::EbookFile || (path.is_file() && is_supported_ebook(&path)) {
+                self.open_ebook(path, ctx);
+            } else {
+                self.open_folder(path, ctx);
+            }
         }
     }
 }
@@ -2748,7 +3770,11 @@ impl eframe::App for ComicFlowApp {
         }
 
         if in_reader {
-            self.render_canvas(ctx, dt);
+            if self.ebook.is_some() {
+                self.render_ebook_canvas(ctx, dt);
+            } else {
+                self.render_canvas(ctx, dt);
+            }
         } else {
             self.render_library_view(ctx);
         }

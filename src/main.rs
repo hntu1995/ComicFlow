@@ -20,7 +20,7 @@ fn main() -> eframe::Result<()> {
         std::process::exit(code);
     }
 
-    let initial_folder = args.into_iter().next().map(PathBuf::from);
+    let initial_target = args.into_iter().next().map(PathBuf::from);
 
     let (icon_rgba, icon_w, icon_h) = generate_app_icon_rgba();
     let viewport = egui::ViewportBuilder::default()
@@ -41,7 +41,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "ComicFlow",
         options,
-        Box::new(move |cc| Ok(Box::new(ComicFlowApp::new(cc, initial_folder)))),
+        Box::new(move |cc| Ok(Box::new(ComicFlowApp::new(cc, initial_target)))),
     )
 }
 

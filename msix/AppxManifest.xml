@@ -8,7 +8,7 @@
   <Identity
     Name="hntu1995.ComicFlow"
     Publisher="CN=D253D1A8-135B-45EA-BF00-97D5AEB86634"
-    Version="1.0.0.0"
+    Version="1.1.0.0"
     ProcessorArchitecture="x64" />
 
   <Properties>
@@ -33,7 +33,7 @@
       EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
         DisplayName="ComicFlow - Comic &amp; Manga Reader"
-        Description="Fast, 100% offline Windows comic, manga, and manhua reader with a visual bookshelf library, locked persistent zoom, hands-free Auto-Scroll, and seamless cross-chapter reading."
+        Description="Fast, 100% offline Windows comic, manga, and ebook reader (EPUB, PRC, MOBI, AZW, TXT) with a visual bookshelf library, locked persistent zoom, hands-free Auto-Scroll, and seamless cross-chapter reading."
         BackgroundColor="#101114"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png">
